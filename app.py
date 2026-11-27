@@ -1,4 +1,5 @@
 import io
+import math
 import re
 import hashlib
 import hmac
@@ -866,12 +867,13 @@ with tabs[3]:
                         or "PDF sin texto seleccionable"
                     )
 
-                if st.session_state.get("pdf_parser_version") != 4 or st.session_state.get("pdf_hash") != huella or st.session_state.get("pdf_catalogo") != hashlib.sha256(p.to_json().encode()).hexdigest():
-                    st.session_state["pdf_parser_version"] = 4
+                if st.session_state.get("pdf_parser_version") != 5 or st.session_state.get("pdf_hash") != huella or st.session_state.get("pdf_catalogo") != hashlib.sha256(p.to_json().encode()).hexdigest():
+                    st.session_state["pdf_parser_version"] = 5
                     st.session_state["pdf_hash"] = huella
                     st.session_state["pdf_catalogo"] = hashlib.sha256(p.to_json().encode()).hexdigest()
                     candidatos, no_reconocidas = detectar_candidatos_por_nombre(texto, p, archivo)
                     st.session_state["lineas_pdf"] = pd.DataFrame(candidatos, columns=["nombre", "cantidad", "descripcion_pdf", "codigo_pdf"])
+                    st.session_state["lineas_pdf"].insert(0, "descontar", False)
                     st.session_state["lineas_no_reconocidas"] = no_reconocidas
 
             except Exception as e:
@@ -885,18 +887,19 @@ with tabs[3]:
             if pendientes:
                 with st.expander(f"Líneas no reconocidas automáticamente ({len(pendientes)})"):
                     st.text("\n".join(pendientes[:150]))
-            st.caption("Revisa cada descripción del PDF y selecciona el producto del catálogo si aparece vacío. Ninguna salida se descuenta sin tu confirmación.")
+            st.caption("Marca Descontar únicamente en los productos que deseas registrar. Si un producto marcado no tiene nombre, selecciónalo del catálogo. Los demás se omitirán.")
 
             editadas = st.data_editor(
                 st.session_state["lineas_pdf"],
-                num_rows="dynamic",
+                num_rows="fixed",
                 use_container_width=True,
                 hide_index=True,
                 column_config={
+                    "descontar": st.column_config.CheckboxColumn("Descontar", default=False),
                     "nombre": st.column_config.SelectboxColumn(
                         "Nombre completo del producto",
-                        options=p["descripcion"].dropna().tolist(),
-                        required=True
+                        options=p["descripcion"].dropna().unique().tolist(),
+                        required=False
                     ),
                     "cantidad": st.column_config.NumberColumn(
                         "Cantidad", min_value=0.001, format="%.3f", required=True
@@ -906,6 +909,10 @@ with tabs[3]:
                 },
                 key=f"editor_pdf_{huella}_{st.session_state.get('pdf_catalogo', '')[:10]}"
             )
+
+            seleccionadas = editadas.loc[editadas["descontar"].fillna(False).astype(bool)].copy()
+            st.info(f"Productos seleccionados: {len(seleccionadas)} | Líneas omitidas: {len(editadas) - len(seleccionadas)}")
+            st.warning("Las líneas omitidas no se descontarán. La misma guía podría quedar registrada como procesada y no admitir una segunda carga.")
 
             st.subheader("Stock disponible")
 
@@ -931,27 +938,27 @@ with tabs[3]:
                             "Escribe el número de guía"
                         )
 
-                    if editadas.empty:
+                    if seleccionadas.empty:
                         raise ValueError(
-                            "Agrega al menos una línea"
+                            "Marca Descontar en al menos un producto"
                         )
 
-                    if editadas[
+                    if seleccionadas[
                         ["nombre", "cantidad"]
                     ].isna().any().any():
                         raise ValueError(
-                            "Hay productos sin identificar. Selecciona su nombre en el catálogo antes de confirmar; si falta, regístralo primero."
+                            "Hay productos marcados sin identificar. Selecciona su nombre o desmarca Descontar."
                         )
 
                     lineas = []
                     # Solo nombres únicos: no se adivina un código si hay descripciones duplicadas.
                     conteos_nombres = p["descripcion"].value_counts()
                     mapa_nombres = dict(zip(p["descripcion"], p["codigo"]))
-                    for fila in editadas.itertuples(index=False):
+                    for fila in seleccionadas.itertuples(index=False):
                         nombre = str(fila.nombre)
                         if nombre not in mapa_nombres or conteos_nombres[nombre] != 1:
                             raise ValueError(f"Nombre no encontrado o duplicado: {nombre}. Corrige el catálogo antes de continuar.")
-                        if float(fila.cantidad) <= 0:
+                        if not math.isfinite(float(fila.cantidad)) or float(fila.cantidad) <= 0:
                             raise ValueError("La cantidad debe ser mayor que cero")
                         lineas.append({"codigo": str(mapa_nombres[nombre]), "cantidad": float(fila.cantidad)})
 
