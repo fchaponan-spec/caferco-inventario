@@ -291,7 +291,7 @@ def detectar_candidatos_por_nombre(texto, catalogo, archivo=None):
         if inicio is None:
             return [], ["No se encontró la tabla de productos de la guía electrónica."]
         patron = re.compile(
-            r"^\s*(\d{3,12})\s+(.+?)\s+(LATA|LATAS|ROLLO|ROLLOS|UND|UNID|UNIDAD|UNIDADES|KG|KGS|CAJA|CAJAS|BOLSA|BOLSAS|PAQ|M|M2)\s+(\d+(?:[.,]\d+)?)\s*$",
+            r"^\s*([A-Z0-9][A-Z0-9-]{1,30})\s+(.+?)\s+(LATA|LATAS|ROLLO|ROLLOS|UND|UNID|UNIDAD|UNIDADES|KG|KGS|CAJA|CAJAS|BOLSA|BOLSAS|PAQ|PQT|PAQUETE|PAQUETES|M|M2)\s+(\d+(?:[.,]\d+)?)\s*$",
             re.I
         )
         for linea in lineas[inicio:]:
@@ -311,7 +311,7 @@ def detectar_candidatos_por_nombre(texto, catalogo, archivo=None):
             return [], ["No se encontró un formato de guía compatible."]
         patron_item = re.compile(r"^\s*(\d{1,3})\s+([A-Z0-9-]{2,})\s+(.+)$")
         patron_cantidad = re.compile(
-            r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(ROLLOS?|UND|UNID(?:AD(?:ES)?)?|KG|KGS|CAJAS?|PAQ|BOLSAS?)\b", re.I)
+            r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(ROLLOS?|UND|UNID(?:AD(?:ES)?)?|KG|KGS|CAJAS?|PAQ|PQT|PAQUETES?|LATAS?|BOLSAS?)\b", re.I)
         for linea in lineas[inicio:]:
             if re.search(r"^\s*(SON:|TOTAL\b|EXIJA\b|Powered by\b)", linea, re.I):
                 break
@@ -329,7 +329,7 @@ def detectar_candidatos_por_nombre(texto, catalogo, archivo=None):
 
     equivalencias = {"ROLLOS": "ROLLO", "LATAS": "LATA", "UNIDAD": "UND",
                      "UNIDADES": "UND", "UNID": "UND", "KGS": "KG",
-                     "CAJAS": "CAJA", "BOLSAS": "BOLSA"}
+                     "CAJAS": "CAJA", "BOLSAS": "BOLSA", "PAQ": "PQT", "PAQUETE": "PQT", "PAQUETES": "PQT"}
     for fila in filas:
         descripcion = " ".join(fila["descripcion_pdf"].split())
         clave = normalizar_nombre(descripcion)
@@ -338,12 +338,16 @@ def detectar_candidatos_por_nombre(texto, catalogo, archivo=None):
         nombre = None
         if len(coincidencias) == 1:
             producto = coincidencias.iloc[0]
-            unidad_catalogo = str(producto["unidad"]).upper()
+            unidad_catalogo = str(producto["unidad"]).strip().upper()
+            unidad_catalogo = equivalencias.get(unidad_catalogo, unidad_catalogo)
             # LATA es una presentación de producto. Si el nombre contiene LATA,
             # una LATA del PDF puede corresponder a una UND del catálogo.
             unidad_valida = (unidad_pdf == unidad_catalogo or
                              (unidad_pdf == "LATA" and unidad_catalogo == "UND"
-                              and "LATA" in clave.split()))
+                              and "LATA" in clave.split()) or
+                             (unidad_pdf == "PQT" and unidad_catalogo == "UND"
+                              and clave.startswith("LIJA FIERRO NORTON ")
+                              and re.search(r"\b50\s*UND\b", clave) is not None))
             if unidad_valida:
                 nombre = str(producto["descripcion"])
             else:
@@ -867,8 +871,8 @@ with tabs[3]:
                         or "PDF sin texto seleccionable"
                     )
 
-                if st.session_state.get("pdf_parser_version") != 5 or st.session_state.get("pdf_hash") != huella or st.session_state.get("pdf_catalogo") != hashlib.sha256(p.to_json().encode()).hexdigest():
-                    st.session_state["pdf_parser_version"] = 5
+                if st.session_state.get("pdf_parser_version") != 6 or st.session_state.get("pdf_hash") != huella or st.session_state.get("pdf_catalogo") != hashlib.sha256(p.to_json().encode()).hexdigest():
+                    st.session_state["pdf_parser_version"] = 6
                     st.session_state["pdf_hash"] = huella
                     st.session_state["pdf_catalogo"] = hashlib.sha256(p.to_json().encode()).hexdigest()
                     candidatos, no_reconocidas = detectar_candidatos_por_nombre(texto, p, archivo)
