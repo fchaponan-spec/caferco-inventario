@@ -260,76 +260,72 @@ def texto_pdf(archivo):
 
 
 def normalizar_nombre(valor):
-    texto = unicodedata.normalize("NFKD", str(valor).upper())
+    texto = str(valor).upper().replace("½", " 1/2").replace("¼", " 1/4").replace("¾", " 3/4")
+    texto = unicodedata.normalize("NFKD", texto)
     texto = "".join(c for c in texto if not unicodedata.combining(c))
-    texto = texto.replace("×", "X").replace("½", "1/2")
-    texto = re.sub(r"[^A-Z0-9]+", " ", texto)
-    return " ".join(texto.split())
+    texto = texto.replace("×", "X").replace("⁄", "/")
+    texto = re.sub(r"\s*X\s*(?=\d)", " X ", texto)
+    return " ".join(re.sub(r"[^A-Z0-9/]+", " ", texto).split())
 
 
 def detectar_candidatos_por_nombre(texto, catalogo, archivo=None):
-    """Interpreta notas de venta y guías de remisión electrónica CAFERCO.
-
-    Nunca registra movimientos: solo propone líneas para revisión humana.
-    """
-    encontrados, pendientes = [], []
-    if not texto or not texto.strip():
-        return encontrados, ["El PDF no contiene texto seleccionable."]
-
+    encontrados, pendientes, filas = [], [], []
     catalogo = catalogo.copy()
     catalogo["clave_nombre"] = catalogo["descripcion"].map(normalizar_nombre)
-    lineas = texto.splitlines()
-    filas = []
-
-    # Formato GRE: CÓDIGO | DESCRIPCIÓN | UM | CANTIDAD.
-    # A diferencia de una nota de venta, la cantidad aparece DESPUÉS de la unidad.
-    if re.search(r"GUIA DE REMISION|GUÍA DE REMISIÓN", texto, re.I):
-        inicio = next((i + 1 for i, l in enumerate(lineas)
-                       if "DESCRIPCION" in normalizar_nombre(l)
-                       and "CANTIDAD" in normalizar_nombre(l)
-                       and "CODIGO" in normalizar_nombre(l)), None)
-        if inicio is None:
-            return [], ["No se encontró la tabla de productos de la guía electrónica."]
-        patron = re.compile(
-            r"^\s*([A-Z0-9][A-Z0-9-]{1,30})\s+(.+?)\s+(LATA|LATAS|ROLLO|ROLLOS|UND|UNID|UNIDAD|UNIDADES|KG|KGS|CAJA|CAJAS|BOLSA|BOLSAS|PAQ|PQT|PAQUETE|PAQUETES|M|M2)\s+(\d+(?:[.,]\d+)?)\s*$",
-            re.I
-        )
-        for linea in lineas[inicio:]:
-            if re.search(r"^\s*(Observaci[oó]n|Total cantidad|Total Peso|Resumen:|Powered by)", linea, re.I):
-                break
-            m = patron.match(linea)
-            if m:
-                filas.append({"codigo_pdf": m.group(1),
-                              "descripcion_pdf": m.group(2).strip(),
-                              "unidad_pdf": m.group(3).upper(),
-                              "cantidad": float(m.group(4).replace(",", "."))})
-    else:
-        # Formato nota de venta: ITM CODIGO DESCRIPCION ... CANTIDAD U.M.
-        inicio = next((i + 1 for i, l in enumerate(lineas)
-                       if re.search(r"\bITM\s+CODIGO\b", normalizar_nombre(l))), None)
-        if inicio is None:
-            return [], ["No se encontró un formato de guía compatible."]
-        patron_item = re.compile(r"^\s*(\d{1,3})\s+([A-Z0-9-]{2,})\s+(.+)$")
-        patron_cantidad = re.compile(
-            r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(ROLLOS?|UND|UNID(?:AD(?:ES)?)?|KG|KGS|CAJAS?|PAQ|PQT|PAQUETES?|LATAS?|BOLSAS?)\b", re.I)
-        for linea in lineas[inicio:]:
-            if re.search(r"^\s*(SON:|TOTAL\b|EXIJA\b|Powered by\b)", linea, re.I):
-                break
-            m = patron_item.match(linea)
-            if m:
-                cant = patron_cantidad.search(m.group(3))
-                if cant:
-                    filas.append({"codigo_pdf": m.group(2),
-                                  "descripcion_pdf": m.group(3)[:cant.start()].strip(),
-                                  "cantidad": float(cant.group(1).replace(",", ".")),
-                                  "unidad_pdf": cant.group(2).upper()})
-                    continue
-            if filas and linea.strip() and not patron_cantidad.search(linea):
-                filas[-1]["descripcion_pdf"] += " " + linea.strip()
-
+    if archivo is None:
+        return [], ["Adjunta el PDF original."]
+    with fitz.open(stream=archivo.getvalue(), filetype="pdf") as pdf:
+        for pagina in pdf:
+            palabras = pagina.get_text("words")
+            grupos = []
+            for w in sorted(palabras, key=lambda w: ((w[1]+w[3])/2,w[0])):
+                y = (w[1]+w[3])/2
+                if not grupos or abs(y-grupos[-1][0]) > 3:
+                    grupos.append((y, [w]))
+                else:
+                    grupos[-1][1].append(w)
+            encabezado = None
+            for i, (y, ws) in enumerate(grupos):
+                h = {normalizar_nombre(w[4]): w for w in ws}
+                if "CODIGO" in h and "DESCRIPCION" in h and any(k.startswith("CANTIDAD") for k in h):
+                    encabezado = (i,h); break
+            if encabezado is None:
+                pendientes.append(f"Página {pagina.number+1}: tabla no identificada; revisar manualmente.")
+                continue
+            i,h = encabezado
+            cx = h["CODIGO"][0]-2; dx = h["DESCRIPCION"][0]-2
+            qk = next(k for k in h if k.startswith("CANTIDAD")); qx = h[qk][0]-25
+            ux = h.get("UM", h.get("U M"))
+            unido = qk != "CANTIDAD"
+            limite_desc = h["MARCA"][0]-2 if "MARCA" in h else (ux[0]-2 if ux else qx)
+            limite_cant = min([w[0]-25 for k,w in h.items() if k in ("P", "P UNIT", "IMPORTE") and w[0]>h[qk][0]] or [pagina.rect.width])
+            actual = None
+            for y,ws in grupos[i+1:]:
+                ws = sorted(ws,key=lambda w:w[0]); linea = " ".join(w[4] for w in ws)
+                if re.search(r"\b(?:SON:|OBSERVACI[ÓO]N|TOTAL CANTIDAD|OP\. GRAVADA|RESUMEN:|TOTAL PESO)" ,linea,re.I): break
+                cod = " ".join(w[4] for w in ws if cx<=w[0]<dx)
+                desc = " ".join(w[4] for w in ws if dx<=w[0]<limite_desc)
+                if re.fullmatch(r"[A-Z0-9-]{2,}",cod,re.I):
+                    actual = {"codigo_pdf":cod,"descripcion_pdf":desc,"cantidad":None,"unidad_pdf":""}
+                    filas.append(actual)
+                    if unido:
+                        campo = " ".join(w[4] for w in ws if qx<=w[0]<limite_cant)
+                        m = re.fullmatch(r"([\d,]+(?:\.\d+)?)\s*([A-Z0-9.]+)",campo,re.I)
+                        if m: actual.update(cantidad=float(m[1].replace(",","")),unidad_pdf=m[2].upper())
+                    elif ux:
+                        unidad = " ".join(w[4] for w in ws if ux[0]-2<=w[0]<h[qk][0] and not re.fullmatch(r"[\d,]+(?:\.\d+)?",w[4]))
+                        # Cantidad alineada a la derecha; excluir palabras de unidad y precio.
+                        nums = [w[4] for w in ws if w[0]>=ux[0]-2 and w[2]<=h[qk][2]+20 and re.fullmatch(r"[\d,]+(?:\.\d+)?",w[4])]
+                        actual["unidad_pdf"] = unidad.upper()
+                        if len(nums)==1: actual["cantidad"]=float(nums[0].replace(",",""))
+                elif actual and desc and not cod:
+                    actual["descripcion_pdf"] += " " + desc
+    for fila in filas:
+        if fila["cantidad"] is None:
+            pendientes.append(f"{fila['descripcion_pdf']}: cantidad no identificada; completar manualmente.")
     equivalencias = {"ROLLOS": "ROLLO", "LATAS": "LATA", "UNIDAD": "UND",
                      "UNIDADES": "UND", "UNID": "UND", "KGS": "KG",
-                     "CAJAS": "CAJA", "BOLSAS": "BOLSA", "PAQ": "PQT", "PAQUETE": "PQT", "PAQUETES": "PQT"}
+                     "CAJAS": "CAJA", "BOLSAS": "BOLSA", "PQT": "PAQ", "PAQUETE": "PAQ", "PAQUETES": "PAQ"}
     for fila in filas:
         descripcion = " ".join(fila["descripcion_pdf"].split())
         clave = normalizar_nombre(descripcion)
@@ -338,16 +334,14 @@ def detectar_candidatos_por_nombre(texto, catalogo, archivo=None):
         nombre = None
         if len(coincidencias) == 1:
             producto = coincidencias.iloc[0]
-            unidad_catalogo = str(producto["unidad"]).strip().upper()
+            unidad_catalogo = str(producto["unidad"]).upper()
             unidad_catalogo = equivalencias.get(unidad_catalogo, unidad_catalogo)
             # LATA es una presentación de producto. Si el nombre contiene LATA,
             # una LATA del PDF puede corresponder a una UND del catálogo.
             unidad_valida = (unidad_pdf == unidad_catalogo or
+                             (unidad_pdf == "PAQ" and unidad_catalogo == "UND" and re.search(r"\(\s*\d+\s*UND\s*\)", descripcion, re.I)) or
                              (unidad_pdf == "LATA" and unidad_catalogo == "UND"
-                              and "LATA" in clave.split()) or
-                             (unidad_pdf == "PQT" and unidad_catalogo == "UND"
-                              and clave.startswith("LIJA FIERRO NORTON ")
-                              and re.search(r"\b50\s*UND\b", clave) is not None))
+                              and "LATA" in clave.split()))
             if unidad_valida:
                 nombre = str(producto["descripcion"])
             else:
@@ -362,6 +356,8 @@ def detectar_candidatos_por_nombre(texto, catalogo, archivo=None):
     if not encontrados:
         pendientes.append("No se identificaron filas con cantidades; revisa el PDF.")
     return encontrados, pendientes
+
+
 
 
 def mostrar_panel():
@@ -849,8 +845,8 @@ with tabs[3]:
 
         numero = st.text_input(
             "Número de guía / documento",
-            value=archivo.name.rsplit(".", 1)[0] if archivo else "",
-            key="numero_guia"
+            value=(re.sub(r"^\d{11}-\d{2}-", "", archivo.name.rsplit(".", 1)[0]) if archivo else ""),
+            key="numero_guia_" + (hashlib.sha256(archivo.getvalue()).hexdigest() if archivo else "vacio")
         ).strip()
 
         if archivo:
