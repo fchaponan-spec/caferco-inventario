@@ -1,4 +1,7 @@
 import io
+import subprocess
+import csv
+from types import SimpleNamespace
 import math
 import re
 import hashlib
@@ -259,6 +262,37 @@ def texto_pdf(archivo):
         )
 
 
+def es_imagen(archivo):
+    return not archivo.name.lower().endswith(".pdf")
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def leer_imagen(datos):
+    # OCR local: no se envían documentos a servicios externos.
+    with fitz.open(stream=datos) as doc:
+        pix = doc[0].get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+        escala = 595 / pix.width
+        resultado = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "spa+eng", "--psm", "6", "tsv"],
+            input=pix.tobytes("png"), capture_output=True, timeout=60, check=True)
+    palabras = []
+    for r in csv.DictReader(io.StringIO(resultado.stdout.decode("utf-8")), delimiter="\t"):
+        if r.get("level") != "5" or not r.get("text", "").strip():
+            continue
+        x,y,w,h = [int(r[k])*escala for k in ("left","top","width","height")]
+        palabras.append((x,y,x+w,y+h,r["text"],0,0,0))
+    return palabras
+
+
+def paginas_documento(archivo):
+    if es_imagen(archivo):
+        palabras = leer_imagen(archivo.getvalue())
+        yield SimpleNamespace(number=0, rect=SimpleNamespace(width=595), get_text=lambda modo: palabras)
+    else:
+        with fitz.open(stream=archivo.getvalue(), filetype="pdf") as pdf:
+            yield from pdf
+
+
 def normalizar_nombre(valor):
     texto = str(valor).upper().replace("½", " 1/2").replace("¼", " 1/4").replace("¾", " 3/4")
     texto = unicodedata.normalize("NFKD", texto)
@@ -274,8 +308,7 @@ def detectar_candidatos_por_nombre(texto, catalogo, archivo=None):
     catalogo["clave_nombre"] = catalogo["descripcion"].map(normalizar_nombre)
     if archivo is None:
         return [], ["Adjunta el PDF original."]
-    with fitz.open(stream=archivo.getvalue(), filetype="pdf") as pdf:
-        for pagina in pdf:
+    for pagina in paginas_documento(archivo):
             palabras = pagina.get_text("words")
             grupos = []
             for w in sorted(palabras, key=lambda w: ((w[1]+w[3])/2,w[0])):
@@ -592,7 +625,7 @@ tabs = st.tabs([
     "📈 Panel",
     "📦 Productos",
     "➕ Ingresos",
-    "📄 Salidas PDF",
+    "📄 Salidas",
     "📊 Stock / Kardex",
     "🧮 Inventario físico",
     "⬇️ Respaldo"
@@ -822,7 +855,7 @@ with tabs[2]:
 
 with tabs[3]:
     st.subheader(
-        "Salida por guía PDF — revisión obligatoria"
+        "Salida por documento o imagen — revisión obligatoria"
     )
 
     st.warning(
@@ -838,15 +871,20 @@ with tabs[3]:
             "Registra productos antes de procesar salidas"
         )
     else:
+        ciclo = st.session_state.get("salida_ciclo", 0)
+        aviso = st.session_state.pop("salida_aviso", None)
+        if aviso:
+            st.success(aviso)
         archivo = st.file_uploader(
-            "Adjunta la guía PDF",
-            type=["pdf"]
+            "Adjunta PDF, captura o fotografía",
+            type=["pdf", "png", "jpg", "jpeg", "webp"],
+            key=f"salida_archivo_{ciclo}"
         )
 
         numero = st.text_input(
             "Número de guía / documento",
-            value=(re.sub(r"^\d{11}-\d{2}-", "", archivo.name.rsplit(".", 1)[0]) if archivo else ""),
-            key="numero_guia_" + (hashlib.sha256(archivo.getvalue()).hexdigest() if archivo else "vacio")
+            value=(re.sub(r"^\d{11}-\d{2}-", "", archivo.name.rsplit(".", 1)[0]) if archivo and not es_imagen(archivo) else ""),
+            key=f"numero_guia_{ciclo}_" + (hashlib.sha256(archivo.getvalue()).hexdigest() if archivo else "vacio")
         ).strip()
 
         if archivo:
@@ -857,7 +895,15 @@ with tabs[3]:
             st.caption(f"Archivo: {archivo.name}")
 
             try:
-                texto = texto_pdf(archivo)
+                if es_imagen(archivo):
+                    st.image(archivo.getvalue(), caption="Captura adjunta", width=500)
+                    try:
+                        texto = " ".join(w[4] for w in leer_imagen(archivo.getvalue()))
+                    except Exception as error_ocr:
+                        texto = ""
+                        st.warning(f"OCR no disponible. Puedes completar las filas manualmente: {error_ocr}")
+                else:
+                    texto = texto_pdf(archivo)
 
                 with st.expander(
                     "Ver texto extraído del PDF"
@@ -871,7 +917,10 @@ with tabs[3]:
                     st.session_state["pdf_parser_version"] = 6
                     st.session_state["pdf_hash"] = huella
                     st.session_state["pdf_catalogo"] = hashlib.sha256(p.to_json().encode()).hexdigest()
-                    candidatos, no_reconocidas = detectar_candidatos_por_nombre(texto, p, archivo)
+                    try:
+                        candidatos, no_reconocidas = detectar_candidatos_por_nombre(texto, p, archivo)
+                    except Exception as error_lectura:
+                        candidatos, no_reconocidas = [], [f"Lectura no disponible: {error_lectura}"]
                     st.session_state["lineas_pdf"] = pd.DataFrame(candidatos, columns=["nombre", "cantidad", "descripcion_pdf", "codigo_pdf"])
                     st.session_state["lineas_pdf"].insert(0, "descontar", False)
                     st.session_state["lineas_no_reconocidas"] = no_reconocidas
@@ -891,7 +940,7 @@ with tabs[3]:
 
             editadas = st.data_editor(
                 st.session_state["lineas_pdf"],
-                num_rows="fixed",
+                num_rows="dynamic",
                 use_container_width=True,
                 hide_index=True,
                 column_config={
@@ -907,7 +956,7 @@ with tabs[3]:
                     "descripcion_pdf": st.column_config.TextColumn("Descripción leída del PDF", disabled=True),
                     "codigo_pdf": st.column_config.TextColumn("Código impreso (referencia)", disabled=True)
                 },
-                key=f"editor_pdf_{huella}_{st.session_state.get('pdf_catalogo', '')[:10]}"
+                key=f"editor_pdf_{ciclo}_{huella}_{st.session_state.get('pdf_catalogo', '')[:10]}"
             )
 
             seleccionadas = editadas.loc[editadas["descontar"].fillna(False).astype(bool)].copy()
@@ -924,7 +973,7 @@ with tabs[3]:
 
             confirmar = st.checkbox(
                 "He revisado el PDF, los nombres, "
-                "las cantidades y el número de guía"
+                "las cantidades y el número de guía", key=f"confirmar_salida_{ciclo}_{huella}"
             )
 
             if st.button(
@@ -962,6 +1011,13 @@ with tabs[3]:
                             raise ValueError("La cantidad debe ser mayor que cero")
                         lineas.append({"codigo": str(mapa_nombres[nombre]), "cantidad": float(fila.cantidad)})
 
+                    numero = numero.strip().upper()
+                    previos = documentos()
+                    def clave_numero(n):
+                        partes = str(n).strip().upper().rsplit("-", 1)
+                        return partes[0] + "-" + str(int(partes[1])) if len(partes)==2 and partes[1].isdigit() else str(n).strip().upper()
+                    if not previos.empty and previos["numero"].map(clave_numero).eq(clave_numero(numero)).any():
+                        raise ValueError("Este número de documento ya fue registrado. Revisa el historial antes de continuar.")
                     db().rpc(
                         "app_registrar_salida",
                         {
@@ -972,17 +1028,11 @@ with tabs[3]:
                         }
                     ).execute()
 
-                    st.success(
-                        "Salida registrada y stock "
-                        "descontado correctamente"
-                    )
-
-                    st.session_state.pop(
-                        "pdf_hash", None
-                    )
-                    st.session_state.pop("pdf_catalogo", None)
-                    st.session_state.pop("lineas_pdf", None)
-                    st.session_state.pop("lineas_no_reconocidas", None)
+                    st.session_state["salida_aviso"] = f"Salida {numero} registrada. Stock actualizado. Puedes cargar otro documento."
+                    for k in ("pdf_hash", "pdf_catalogo", "lineas_pdf", "lineas_no_reconocidas"):
+                        st.session_state.pop(k, None)
+                    st.session_state["salida_ciclo"] = ciclo + 1
+                    st.rerun()
 
                 except Exception as e:
                     st.error(
